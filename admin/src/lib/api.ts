@@ -221,6 +221,7 @@ export interface TopologyNode {
   id: string; kind: "clients" | "bridge" | "exit" | "route" | "internet" | "control" | "source" | "egress";
   // route nodes (PRXNS-35): monitoring-only paths from service_config.routes
   route_kind?: "tls" | "awg"; feeds?: string[];
+  reached_via?: string; // exit nodes: bridge/hop that answered when the direct probe did not
   label: string; sub?: string; addr?: string; via?: string; state: TopologyState;
   latency_ms?: number; devices: number; total_devices?: number; error?: string; checks?: TopologyCheck[];
 }

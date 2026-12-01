@@ -144,9 +144,10 @@ type Check struct {
 
 type Node struct {
 	ID           string   `json:"id"`
-	Kind         string   `json:"kind"`                 // clients|bridge|exit|route|internet|control|source|egress
-	RouteKind    string   `json:"route_kind,omitempty"` // route nodes: tls|awg
-	Feeds        []string `json:"feeds,omitempty"`      // route nodes: bridges forwarding into it
+	Kind         string   `json:"kind"`                  // clients|bridge|exit|route|internet|control|source|egress
+	RouteKind    string   `json:"route_kind,omitempty"`  // route nodes: tls|awg
+	Feeds        []string `json:"feeds,omitempty"`       // route nodes: bridges forwarding into it
+	ReachedVia   string   `json:"reached_via,omitempty"` // exit nodes: label of the bridge/hop that answered when the direct probe did not
 	Label        string   `json:"label"`
 	Sub          string   `json:"sub,omitempty"`
 	Addr         string   `json:"addr,omitempty"`
@@ -390,14 +391,17 @@ func (p *Prober) probeOnce() *Snapshot {
 			rmu.Unlock()
 		}()
 	}
+	// Bridges and hops reach the same admin API as the direct probe, so they
+	// fetch the overview too: when Russia cuts the direct path, the exit's
+	// devices and replica state still come through them.
 	for _, e := range entries {
-		probe(e.ID, e.Addr, e.Kind == "exit")
+		probe(e.ID, e.Addr, true)
 	}
 	awgByExit := map[string][]Route{}
 	for _, rt := range routes {
 		switch rt.Kind {
 		case "tls":
-			probe(rt.ID, rt.Addr, false)
+			probe(rt.ID, rt.Addr, true)
 		case "awg":
 			awgByExit[rt.Exit] = append(awgByExit[rt.Exit], rt)
 		}
@@ -561,7 +565,27 @@ func Build(in BuildInput) *Snapshot {
 
 	for _, ex := range exits {
 		r := in.Results[ex.ID]
+		// The exit is alive if its admin API answered on any TLS path: direct,
+		// through a bridge or through a hop. On 2026-12-01 Russia cut the direct
+		// path to Tallinn and Zurich while the Tashkent bridges carried all the
+		// traffic, and judging the exit by the direct probe painted a working exit
+		// red with 0 devices. Every path ends at the same admin API, so the conns
+		// and total of whichever answered describe the whole exit. Only the direct
+		// clients → exit edge and the exit:<id> check keep the direct result.
+		seen, reachedVia := r, ""
+		for _, b := range bridgesOf[ex.ID] {
+			if br := in.Results[b.ID]; !seen.ok && br.ok {
+				seen, reachedVia = br, b.Label
+			}
+		}
+		for _, rt := range routesOf[ex.ID] {
+			if rr := in.Results[rt.ID]; !seen.ok && rt.Kind == "tls" && rr.ok {
+				seen, reachedVia = rr, rt.Label
+			}
+		}
+		alive := seen.ok
 		direct := map[int]bool{}
+		unknownPath := map[int]bool{}
 		viaBridge := map[string]map[int]bool{}
 		viaRoute := map[string]map[int]bool{}
 		mark := func(m map[string]map[int]bool, id string, dev int) {
@@ -570,19 +594,27 @@ func Build(in BuildInput) *Snapshot {
 			}
 			m[id][dev] = true
 		}
-		for _, c := range r.conns {
+		for _, c := range seen.conns {
 			allDevices[c.DeviceID] = true
 			if b, isBridge := bridgeByHost[c.RemoteIP]; isBridge && b.Via == ex.ID {
 				mark(viaBridge, b.ID, c.DeviceID)
 			} else if rt, isRoute := routeByHost[c.RemoteIP+"|"+ex.ID]; isRoute {
 				mark(viaRoute, rt.ID, c.DeviceID)
+			} else if ip := net.ParseIP(c.RemoteIP); ip != nil && (ip.IsPrivate() || ip.IsLoopback()) {
+				// The host nginx SNI router hands every TLS conn to the proxy
+				// container from the docker gateway (172.17.0.1), so the real
+				// peer — and the path — is unknown: count it for the exit only.
+				// Real attribution needs PROXY protocol from nginx.
+				unknownPath[c.DeviceID] = true
 			} else {
 				direct[c.DeviceID] = true
 			}
 		}
 		devices := map[int]bool{}
-		for id := range direct {
-			devices[id] = true
+		for _, set := range []map[int]bool{direct, unknownPath} {
+			for id := range set {
+				devices[id] = true
+			}
 		}
 		for _, group := range []map[string]map[int]bool{viaBridge, viaRoute} {
 			for _, m := range group {
@@ -593,14 +625,16 @@ func Build(in BuildInput) *Snapshot {
 		}
 		nodes = append(nodes, Node{
 			ID: ex.ID, Kind: "exit", Label: ex.Label, Addr: ex.Addr, Sub: hostOf(ex.Addr),
-			State: stateOf(r.ok), LatencyMS: r.latencyMS, Devices: len(devices), TotalDevices: r.total, Error: r.err,
+			State: stateOf(alive), LatencyMS: seen.latencyMS, Devices: len(devices), TotalDevices: seen.total,
+			Error: map[bool]string{true: "", false: r.err}[alive], ReachedVia: reachedVia,
 		})
 		addCheck(Check{ID: "exit:" + ex.ID, Label: "Control plane → " + ex.Label + " (direct)", State: stateOf(r.ok),
 			LatencyMS: r.latencyMS, Devices: len(direct), Detail: "TLS + /admin/api/stats/active on " + ex.Addr, Error: r.err})
 		edges = append(edges, Edge{ID: "clients-" + ex.ID, From: "clients", To: ex.ID, State: stateOf(r.ok),
 			Label: edgeLabel("direct", r.latencyMS, len(direct), r.ok), LatencyMS: r.latencyMS, Devices: len(direct), Error: r.err})
-		edges = append(edges, Edge{ID: ex.ID + "-internet", From: ex.ID, To: "internet", State: stateOf(r.ok),
-			Label: map[bool]string{true: "ok", false: "no answer"}[r.ok], Devices: len(devices), Error: r.err})
+		edges = append(edges, Edge{ID: ex.ID + "-internet", From: ex.ID, To: "internet", State: stateOf(alive),
+			Label: map[bool]string{true: "ok", false: "no answer"}[alive], Devices: len(devices),
+			Error: map[bool]string{true: "", false: r.err}[alive]})
 
 		for _, b := range bridgesOf[ex.ID] {
 			br := in.Results[b.ID]
@@ -666,10 +700,10 @@ func Build(in BuildInput) *Snapshot {
 		}
 
 		// Replica freshness: the exit's total_devices vs the primary's.
-		if r.ok {
+		if alive {
 			st, detail := OK, "in sync"
-			if in.LocalDevices >= 0 && r.total != in.LocalDevices {
-				st, detail = Down, fmt.Sprintf("%d devices here, %d on the exit", in.LocalDevices, r.total)
+			if in.LocalDevices >= 0 && seen.total != in.LocalDevices {
+				st, detail = Down, fmt.Sprintf("%d devices here, %d on the exit", in.LocalDevices, seen.total)
 			} else if in.LocalDevices >= 0 {
 				detail = fmt.Sprintf("%d devices on both", in.LocalDevices)
 			}

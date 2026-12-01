@@ -255,3 +255,65 @@ func TestParseRoutes(t *testing.T) {
 		}
 	}
 }
+
+// PRXNS-35 follow-up: an exit Russia cuts directly but that answers through a
+// bridge or hop is alive — its internet edge, devices and replica come from
+// that answer; only the direct path stays red.
+func TestBuildExitAliveThroughHopOnly(t *testing.T) {
+	in := tashkentInput()
+	conns := in.Results["fastvps-ee"].conns
+	in.Results["fastvps-ee"] = probeResult{err: "context deadline exceeded", latencyMS: 5000}
+	in.Results["tas-ee"] = probeResult{ok: true, latencyMS: 190, total: 2, conns: conns}
+	in.Results["fastvps-ee-msk"] = probeResult{ok: true, latencyMS: 450, total: 2, conns: conns}
+	s := Build(in)
+	n := findNode(s, "fastvps-ee")
+	if n == nil || n.State != OK || n.Devices != 2 || n.TotalDevices != 2 || n.ReachedVia != "Tallinn via Moscow" {
+		t.Fatalf("exit node: %+v", n)
+	}
+	if e := findEdge(s, "fastvps-ee-internet"); e == nil || e.State != OK {
+		t.Fatalf("exit→internet: %+v", e)
+	}
+	if e := findEdge(s, "clients-fastvps-ee"); e == nil || e.State != Down {
+		t.Fatalf("direct edge must stay red: %+v", e)
+	}
+	if e := findEdge(s, "control-fastvps-ee"); e == nil || e.State != OK {
+		t.Fatalf("replica edge: %+v", e)
+	}
+	if e := findEdge(s, "clients-fastvps-ee-msk"); e == nil || e.Devices != 1 {
+		t.Fatalf("devices through the bridge: %+v", e)
+	}
+}
+
+func TestBuildExitDownWhenNoPathAnswers(t *testing.T) {
+	in := tashkentInput()
+	for _, id := range []string{"fastvps-ee", "fastvps-ee-msk", "tas-ee"} {
+		in.Results[id] = probeResult{err: "context deadline exceeded", latencyMS: 5000}
+	}
+	s := Build(in)
+	if n := findNode(s, "fastvps-ee"); n == nil || n.State != Down || n.ReachedVia != "" {
+		t.Fatalf("exit node: %+v", n)
+	}
+	if e := findEdge(s, "fastvps-ee-internet"); e == nil || e.State != Down {
+		t.Fatalf("exit→internet: %+v", e)
+	}
+}
+
+// Behind the host nginx SNI router every TLS conn reaches the exit's proxy
+// from the docker gateway, so its path is unknown: it counts for the exit,
+// never for the direct edge or a bridge.
+func TestBuildDockerGatewayConnsHaveUnknownPath(t *testing.T) {
+	in := tashkentInput()
+	in.Results["fastvps-ee"] = probeResult{ok: true, latencyMS: 60, total: 2, conns: []activeConn{
+		{DeviceID: 1, RemoteIP: "172.17.0.1"}, {DeviceID: 2, RemoteIP: "172.17.0.1"}, {DeviceID: 3, RemoteIP: "127.0.0.1"},
+	}}
+	s := Build(in)
+	if n := findNode(s, "fastvps-ee"); n == nil || n.Devices != 3 {
+		t.Fatalf("exit devices: %+v", n)
+	}
+	if e := findEdge(s, "clients-fastvps-ee"); e == nil || e.Devices != 0 {
+		t.Fatalf("direct edge must not claim gateway conns: %+v", e)
+	}
+	if n := findNode(s, "clients"); n == nil || n.Devices != 3 {
+		t.Fatalf("clients: %+v", n)
+	}
+}

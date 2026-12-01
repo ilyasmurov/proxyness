@@ -176,7 +176,10 @@ function buildMachines(snap: TopologySnapshot, hosts: Record<string, HostInfo>):
     cards.push({
       id: ex.id, kind: "exit", host: hostOf(ex.addr), state: ex.state, h: 80,
       title: `Exit · ${ex.label}`,
-      sub: ex.state === "down" ? shortError(ex.error) : `${portOf(ex.addr)}/tcp · 8443/udp${latency(ex.latency_ms)}`,
+      // alive through a bridge or hop while the direct path is cut: say which
+      sub: ex.state === "down" ? shortError(ex.error)
+        : ex.reached_via ? `up via ${ex.reached_via}${latency(ex.latency_ms)}`
+          : `${portOf(ex.addr)}/tcp · 8443/udp${latency(ex.latency_ms)}`,
       row: `${plural(ex.devices, "device", "devices")} online${ex.total_devices ? ` · ${ex.total_devices} registered` : ""}`,
     });
     const rc = checkById.get(`replica:${ex.id}`);
