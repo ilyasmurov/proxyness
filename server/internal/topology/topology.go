@@ -18,6 +18,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -29,6 +31,12 @@ const (
 	IdleStop     = 2 * time.Minute
 	probeTimeout = 5 * time.Second
 )
+
+// awgProbeTimeout bounds one AmneziaWG handshake. An exit's awg routes share
+// its monitor key and run one after another (see probeOnce), so the three
+// Tallinn routes take at most 3×this, inside probeOnce's deadline. A var so
+// tests can shrink it.
+var awgProbeTimeout = 2 * time.Second
 
 // State of a node, edge or check.
 type State string
@@ -117,6 +125,10 @@ type Source struct {
 	DBPing func(ctx context.Context) error
 	// DNSHost is the name clients poll for config (and the landing).
 	DNSHost string
+	// AWGMonitorDir holds <exit-id>.conf — the AmneziaWG client config of the
+	// monitor peer on that exit (PRXNS-35). No file = the exit's awg routes
+	// stay unknown.
+	AWGMonitorDir string
 }
 
 type Check struct {
@@ -179,7 +191,8 @@ type probeResult struct {
 	latencyMS int64
 	err       string
 	conns     []activeConn
-	total     int // total_devices from /stats/overview (exits only)
+	total     int  // total_devices from /stats/overview (exits only)
+	unknown   bool // not measured (e.g. no monitor key); err says why
 }
 
 // Prober owns the cached snapshot and the lazy loop.
@@ -342,6 +355,19 @@ func (p *Prober) probeEgress(ctx context.Context, proxyURL string) (int64, error
 	return p.now().Sub(start).Milliseconds(), nil // any HTTP answer = the tunnel works (401 expected)
 }
 
+// monitorConf reads the exit's monitor-peer config from AWGMonitorDir.
+func (p *Prober) monitorConf(exit string) (*awgConf, error) {
+	raw, err := os.ReadFile(filepath.Join(p.src.AWGMonitorDir, exit+".conf"))
+	if p.src.AWGMonitorDir == "" || err != nil {
+		return nil, fmt.Errorf("no monitor key for %s", exit)
+	}
+	c, err := parseAWGConf(string(raw))
+	if err != nil {
+		return nil, fmt.Errorf("monitor key for %s: %w", exit, err)
+	}
+	return c, nil
+}
+
 // probeOnce runs every probe concurrently and assembles the snapshot.
 func (p *Prober) probeOnce() *Snapshot {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout+2*time.Second)
@@ -367,10 +393,38 @@ func (p *Prober) probeOnce() *Snapshot {
 	for _, e := range entries {
 		probe(e.ID, e.Addr, e.Kind == "exit")
 	}
+	awgByExit := map[string][]Route{}
 	for _, rt := range routes {
-		if rt.Kind == "tls" {
+		switch rt.Kind {
+		case "tls":
 			probe(rt.ID, rt.Addr, false)
+		case "awg":
+			awgByExit[rt.Exit] = append(awgByExit[rt.Exit], rt)
 		}
+	}
+	// One monitor key per exit, and the server drops an initiation that comes
+	// within 20 ms of the previous one or carries an older timestamp — so an
+	// exit's routes are probed one by one, different exits in parallel.
+	for exit, rts := range awgByExit {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conf, confErr := p.monitorConf(exit)
+			for _, rt := range rts {
+				r := probeResult{unknown: true}
+				if confErr != nil {
+					r.err = confErr.Error()
+				} else {
+					pctx, cancel := context.WithTimeout(ctx, awgProbeTimeout)
+					lat, err := probeAWG(pctx, conf, rt.Addr)
+					cancel()
+					r = probeResult{ok: err == nil, latencyMS: lat, err: errString(err)}
+				}
+				rmu.Lock()
+				results[rt.ID] = r
+				rmu.Unlock()
+			}
+		}()
 	}
 	var dbErr error
 	var dbLat int64
@@ -584,7 +638,7 @@ func Build(in BuildInput) *Snapshot {
 		for _, rt := range routesOf[ex.ID] {
 			rr, probed := in.Results[rt.ID]
 			st := Unknown
-			if probed {
+			if probed && !rr.unknown {
 				st = stateOf(rr.ok)
 			}
 			n := len(viaRoute[rt.ID])

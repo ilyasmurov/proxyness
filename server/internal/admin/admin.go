@@ -52,6 +52,8 @@ func NewHandler(d *db.DB, tr *stats.Tracker, user, password, configAddr string) 
 		},
 		DBPing:  func(ctx context.Context) error { return d.SQL().PingContext(ctx) },
 		DNSHost: "proxyness.smurov.com",
+		// monitor-peer configs live in the proxyness-data volume (PRXNS-35)
+		AWGMonitorDir: "/data/awg-monitor",
 	})
 	mux.HandleFunc("GET /admin/api/topology", h.auth(h.topology))
 
