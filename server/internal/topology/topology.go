@@ -48,6 +48,63 @@ type Entry struct {
 	Via   string `json:"via,omitempty"`  // bridge → exit id
 }
 
+// Route is a monitoring-only path from service_config.routes (PRXNS-35).
+// It never reaches clients: /api/client-config serves a fixed set of fields.
+// A "tls" route is probed like a bridge (the exit's admin API through Addr)
+// and Feeds names the bridges whose DNAT forwards into it — e.g. FirstVDS
+// :4545 → Tashkent :443 → Tallinn draws as bridge → route → exit. An "awg"
+// route is an AmneziaWG endpoint, probed with a real handshake.
+type Route struct {
+	ID    string   `json:"id"`
+	Label string   `json:"label"`
+	Kind  string   `json:"kind"` // "tls" | "awg"
+	Addr  string   `json:"addr"`
+	Exit  string   `json:"exit"`
+	Feeds []string `json:"feeds,omitempty"`
+}
+
+// parseRoutes validates the routes list against the servers list. Any bad
+// entry rejects the whole list: the page then shows the servers as before
+// plus a red "routes" check, instead of a half-drawn guess.
+func parseRoutes(raw string, entries []Entry) ([]Route, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var routes []Route
+	if err := json.Unmarshal([]byte(raw), &routes); err != nil {
+		return nil, fmt.Errorf("routes: %w", err)
+	}
+	kindOf := map[string]string{}
+	for _, e := range entries {
+		kindOf[e.ID] = e.Kind
+	}
+	seen := map[string]bool{}
+	for _, r := range routes {
+		switch {
+		case r.ID == "" || r.Label == "" || r.Addr == "" || r.Exit == "":
+			return nil, fmt.Errorf("routes: %q needs id, label, addr and exit", r.ID)
+		case r.Kind != "tls" && r.Kind != "awg":
+			return nil, fmt.Errorf("routes: %s: kind must be tls or awg", r.ID)
+		case seen[r.ID] || kindOf[r.ID] != "":
+			return nil, fmt.Errorf("routes: duplicate id %s", r.ID)
+		case kindOf[r.Exit] != "exit":
+			return nil, fmt.Errorf("routes: %s: exit %q is not an exit in servers", r.ID, r.Exit)
+		case r.Kind != "tls" && len(r.Feeds) > 0:
+			return nil, fmt.Errorf("routes: %s: only tls routes take feeds", r.ID)
+		}
+		if _, _, err := net.SplitHostPort(r.Addr); err != nil {
+			return nil, fmt.Errorf("routes: %s: addr: %w", r.ID, err)
+		}
+		for _, b := range r.Feeds {
+			if kindOf[b] != "bridge" {
+				return nil, fmt.Errorf("routes: %s: feed %q is not a bridge in servers", r.ID, b)
+			}
+		}
+		seen[r.ID] = true
+	}
+	return routes, nil
+}
+
 // Source is everything the prober needs from the host process.
 type Source struct {
 	ConfigAddr string // e.g. http://172.17.0.1:8443
@@ -74,18 +131,20 @@ type Check struct {
 }
 
 type Node struct {
-	ID           string  `json:"id"`
-	Kind         string  `json:"kind"` // clients|bridge|exit|internet|control|source|egress
-	Label        string  `json:"label"`
-	Sub          string  `json:"sub,omitempty"`
-	Addr         string  `json:"addr,omitempty"`
-	Via          string  `json:"via,omitempty"`
-	State        State   `json:"state"`
-	LatencyMS    int64   `json:"latency_ms,omitempty"`
-	Devices      int     `json:"devices"`
-	TotalDevices int     `json:"total_devices,omitempty"`
-	Error        string  `json:"error,omitempty"`
-	Checks       []Check `json:"checks,omitempty"`
+	ID           string   `json:"id"`
+	Kind         string   `json:"kind"`                 // clients|bridge|exit|route|internet|control|source|egress
+	RouteKind    string   `json:"route_kind,omitempty"` // route nodes: tls|awg
+	Feeds        []string `json:"feeds,omitempty"`      // route nodes: bridges forwarding into it
+	Label        string   `json:"label"`
+	Sub          string   `json:"sub,omitempty"`
+	Addr         string   `json:"addr,omitempty"`
+	Via          string   `json:"via,omitempty"`
+	State        State    `json:"state"`
+	LatencyMS    int64    `json:"latency_ms,omitempty"`
+	Devices      int      `json:"devices"`
+	TotalDevices int      `json:"total_devices,omitempty"`
+	Error        string   `json:"error,omitempty"`
+	Checks       []Check  `json:"checks,omitempty"`
 }
 
 type Edge struct {
@@ -204,27 +263,27 @@ func (p *Prober) basicGet(ctx context.Context, rawURL string) (*http.Response, e
 	return p.client.Do(req)
 }
 
-// fetchEntries reads the servers list and the egress proxy URL from the
-// config service.
-func (p *Prober) fetchEntries(ctx context.Context) ([]Entry, string, int64, error) {
+// fetchEntries reads the servers list, the egress proxy URL and the raw
+// monitoring routes from the config service.
+func (p *Prober) fetchEntries(ctx context.Context) ([]Entry, string, string, int64, error) {
 	start := p.now()
 	resp, err := p.basicGet(ctx, strings.TrimRight(p.src.ConfigAddr, "/")+"/api/admin/services")
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", "", 0, err
 	}
 	defer resp.Body.Close()
 	lat := p.now().Sub(start).Milliseconds()
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", lat, fmt.Errorf("config service: HTTP %d", resp.StatusCode)
+		return nil, "", "", lat, fmt.Errorf("config service: HTTP %d", resp.StatusCode)
 	}
 	var cfg map[string]string
 	if err := json.NewDecoder(resp.Body).Decode(&cfg); err != nil {
-		return nil, "", lat, fmt.Errorf("config service: %w", err)
+		return nil, "", "", lat, fmt.Errorf("config service: %w", err)
 	}
 	var entries []Entry
 	if raw := strings.TrimSpace(cfg["servers"]); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &entries); err != nil {
-			return nil, "", lat, fmt.Errorf("servers list: %w", err)
+			return nil, "", "", lat, fmt.Errorf("servers list: %w", err)
 		}
 	}
 	for i := range entries {
@@ -232,7 +291,7 @@ func (p *Prober) fetchEntries(ctx context.Context) ([]Entry, string, int64, erro
 			entries[i].Kind = "exit"
 		}
 	}
-	return entries, strings.TrimSpace(cfg["egress_proxy"]), lat, nil
+	return entries, strings.TrimSpace(cfg["egress_proxy"]), cfg["routes"], lat, nil
 }
 
 // probeAdmin hits an exit's admin API at addr (directly, or through a
@@ -289,20 +348,29 @@ func (p *Prober) probeOnce() *Snapshot {
 	defer cancel()
 	now := p.now()
 
-	entries, egress, cfgLat, cfgErr := p.fetchEntries(ctx)
+	entries, egress, routesRaw, cfgLat, cfgErr := p.fetchEntries(ctx)
+	routes, routesErr := parseRoutes(routesRaw, entries)
 
 	results := map[string]probeResult{}
 	var wg sync.WaitGroup
 	var rmu sync.Mutex
-	for _, e := range entries {
+	probe := func(id, addr string, withOverview bool) {
 		wg.Add(1)
-		go func(e Entry) {
+		go func() {
 			defer wg.Done()
-			r := p.probeFn(ctx, e.Addr, e.Kind == "exit")
+			r := p.probeFn(ctx, addr, withOverview)
 			rmu.Lock()
-			results[e.ID] = r
+			results[id] = r
 			rmu.Unlock()
-		}(e)
+		}()
+	}
+	for _, e := range entries {
+		probe(e.ID, e.Addr, e.Kind == "exit")
+	}
+	for _, rt := range routes {
+		if rt.Kind == "tls" {
+			probe(rt.ID, rt.Addr, false)
+		}
 	}
 	var dbErr error
 	var dbLat int64
@@ -343,7 +411,7 @@ func (p *Prober) probeOnce() *Snapshot {
 	}
 
 	return Build(BuildInput{
-		Now: now, Entries: entries, Results: results,
+		Now: now, Entries: entries, Routes: routes, RoutesErr: routesErr, Results: results,
 		ConfigLatencyMS: cfgLat, ConfigErr: cfgErr,
 		DBLatencyMS: dbLat, DBErr: dbErr, LocalDevices: local,
 		DNSHost: p.src.DNSHost, DNSIPs: dnsIPs, DNSErr: dnsErr,
@@ -358,7 +426,9 @@ func (p *Prober) probeOnce() *Snapshot {
 type BuildInput struct {
 	Now             time.Time
 	Entries         []Entry
-	Results         map[string]probeResult
+	Routes          []Route // validated by parseRoutes
+	RoutesErr       error
+	Results         map[string]probeResult // by server id and route id; a route without a result is unknown
 	ConfigLatencyMS int64
 	ConfigErr       error
 	DBLatencyMS     int64
@@ -415,6 +485,21 @@ func Build(in BuildInput) *Snapshot {
 		}
 	}
 
+	// Monitoring routes by exit; tls routes also by the host the exit sees
+	// (the route machine MASQUERADEs) and by the bridges that feed them.
+	routesOf := map[string][]Route{}
+	fedBy := map[string][]Route{}
+	routeByHost := map[string]Route{} // host + "|" + exit id
+	for _, rt := range in.Routes {
+		routesOf[rt.Exit] = append(routesOf[rt.Exit], rt)
+		if rt.Kind == "tls" {
+			routeByHost[hostOf(rt.Addr)+"|"+rt.Exit] = rt
+			for _, b := range rt.Feeds {
+				fedBy[b] = append(fedBy[b], rt)
+			}
+		}
+	}
+
 	// Clients node — devices summed over every exit's active connections.
 	allDevices := map[int]bool{}
 	nodes := []Node{{ID: "clients", Kind: "clients", Label: "Clients", State: OK}}
@@ -424,13 +509,19 @@ func Build(in BuildInput) *Snapshot {
 		r := in.Results[ex.ID]
 		direct := map[int]bool{}
 		viaBridge := map[string]map[int]bool{}
+		viaRoute := map[string]map[int]bool{}
+		mark := func(m map[string]map[int]bool, id string, dev int) {
+			if m[id] == nil {
+				m[id] = map[int]bool{}
+			}
+			m[id][dev] = true
+		}
 		for _, c := range r.conns {
 			allDevices[c.DeviceID] = true
 			if b, isBridge := bridgeByHost[c.RemoteIP]; isBridge && b.Via == ex.ID {
-				if viaBridge[b.ID] == nil {
-					viaBridge[b.ID] = map[int]bool{}
-				}
-				viaBridge[b.ID][c.DeviceID] = true
+				mark(viaBridge, b.ID, c.DeviceID)
+			} else if rt, isRoute := routeByHost[c.RemoteIP+"|"+ex.ID]; isRoute {
+				mark(viaRoute, rt.ID, c.DeviceID)
 			} else {
 				direct[c.DeviceID] = true
 			}
@@ -439,9 +530,11 @@ func Build(in BuildInput) *Snapshot {
 		for id := range direct {
 			devices[id] = true
 		}
-		for _, m := range viaBridge {
-			for id := range m {
-				devices[id] = true
+		for _, group := range []map[string]map[int]bool{viaBridge, viaRoute} {
+			for _, m := range group {
+				for id := range m {
+					devices[id] = true
+				}
 			}
 		}
 		nodes = append(nodes, Node{
@@ -457,15 +550,65 @@ func Build(in BuildInput) *Snapshot {
 
 		for _, b := range bridgesOf[ex.ID] {
 			br := in.Results[b.ID]
-			n := len(viaBridge[b.ID])
+			// A bridge that feeds routes also carries their devices. With several
+			// bridges feeding one route the split is unknowable, so each of them
+			// gets all of the route's devices (overcount, never undercount).
+			bridgeDevs := map[int]bool{}
+			for id := range viaBridge[b.ID] {
+				bridgeDevs[id] = true
+			}
+			for _, rt := range fedBy[b.ID] {
+				for id := range viaRoute[rt.ID] {
+					bridgeDevs[id] = true
+				}
+			}
+			n := len(bridgeDevs)
 			nodes = append(nodes, Node{ID: b.ID, Kind: "bridge", Label: b.Label, Addr: b.Addr, Via: ex.ID, Sub: hostOf(b.Addr),
 				State: stateOf(br.ok), LatencyMS: br.latencyMS, Devices: n, Error: br.err})
 			addCheck(Check{ID: "bridge:" + b.ID, Label: "via " + b.Label + " (" + b.Addr + ")", State: stateOf(br.ok),
 				LatencyMS: br.latencyMS, Devices: n, Detail: "TCP through the bridge's DNAT to " + ex.Label + " (UDP not probed)", Error: br.err})
 			edges = append(edges, Edge{ID: "clients-" + b.ID, From: "clients", To: b.ID, State: stateOf(br.ok),
 				Label: devicesLabel(n), Devices: n, Error: br.err})
-			edges = append(edges, Edge{ID: b.ID + "-" + ex.ID, From: b.ID, To: ex.ID, State: stateOf(br.ok),
-				Label: edgeLabel("bridge", br.latencyMS, -1, br.ok), LatencyMS: br.latencyMS, Devices: n, Error: br.err})
+			if len(fedBy[b.ID]) == 0 {
+				edges = append(edges, Edge{ID: b.ID + "-" + ex.ID, From: b.ID, To: ex.ID, State: stateOf(br.ok),
+					Label: edgeLabel("bridge", br.latencyMS, -1, br.ok), LatencyMS: br.latencyMS, Devices: n, Error: br.err})
+			}
+			// The bridge's own probe runs end to end, so its state is the state
+			// of the first leg: bridge red + route green = bridge → route broke.
+			for _, rt := range fedBy[b.ID] {
+				edges = append(edges, Edge{ID: b.ID + "-" + rt.ID, From: b.ID, To: rt.ID, State: stateOf(br.ok),
+					Label: edgeLabel("bridge", br.latencyMS, -1, br.ok), LatencyMS: br.latencyMS, Devices: n, Error: br.err})
+			}
+		}
+
+		for _, rt := range routesOf[ex.ID] {
+			rr, probed := in.Results[rt.ID]
+			st := Unknown
+			if probed {
+				st = stateOf(rr.ok)
+			}
+			n := len(viaRoute[rt.ID])
+			kind, detail := "route", "TCP through "+rt.Addr+" to "+ex.Label
+			if rt.Kind == "awg" {
+				kind, detail = "handshake", "AmneziaWG handshake to "+rt.Addr
+			}
+			label := edgeLabel(kind, rr.latencyMS, -1, rr.ok)
+			if st == Unknown {
+				label = kind + " · not probed"
+			}
+			nodes = append(nodes, Node{ID: rt.ID, Kind: "route", RouteKind: rt.Kind, Label: rt.Label, Addr: rt.Addr, Via: ex.ID,
+				Sub: hostOf(rt.Addr), Feeds: rt.Feeds, State: st, LatencyMS: rr.latencyMS, Devices: n, Error: rr.err})
+			addCheck(Check{ID: "route:" + rt.ID, Label: rt.Label + " (" + rt.Addr + ")", State: st,
+				LatencyMS: rr.latencyMS, Devices: n, Detail: detail, Error: rr.err})
+			if len(rt.Feeds) == 0 {
+				inLabel := devicesLabel(n)
+				if rt.Kind == "awg" {
+					inLabel = "AmneziaWG"
+				}
+				edges = append(edges, Edge{ID: "clients-" + rt.ID, From: "clients", To: rt.ID, State: st, Label: inLabel, Devices: n, Error: rr.err})
+			}
+			edges = append(edges, Edge{ID: rt.ID + "-" + ex.ID, From: rt.ID, To: ex.ID, State: st,
+				Label: label, LatencyMS: rr.latencyMS, Devices: n, Error: rr.err})
 		}
 
 		// Replica freshness: the exit's total_devices vs the primary's.
@@ -481,6 +624,10 @@ func Build(in BuildInput) *Snapshot {
 		} else {
 			edges = append(edges, Edge{ID: "control-" + ex.ID, From: "control", To: ex.ID, State: Unknown, Label: "DB replica · exit unreachable"})
 		}
+	}
+	if in.RoutesErr != nil {
+		addCheck(Check{ID: "routes", Label: "Monitoring routes (service_config.routes)", State: Down,
+			Detail: "routes are drawn only when the whole list is valid", Error: in.RoutesErr.Error()})
 	}
 	nodes[0].Devices = len(allDevices)
 	nodes[0].Sub = devicesLabel(len(allDevices)) + " online"
