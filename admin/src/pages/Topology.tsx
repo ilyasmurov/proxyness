@@ -15,21 +15,26 @@ import { api, type TopologySnapshot, type TopologyNode, type TopologyCheck, type
 // Edge labels live in a top layer on card-coloured pills, so cards never
 // cover them; a failed link shows a short reason here and the full error in
 // the checks table.
+// PRXNS-35: monitoring-only routes (kind "route") land on the machine of
+// their address. A machine that carries only routes (the Tashkent hop) gets
+// a middle column, so bridge → hop → exit reads left to right; without such
+// machines the page keeps its two columns.
 
 const POLL_MS = 15_000;
-const W = 1120;
 const TOP = 20;
 const CARD_W = 260;
 const MACHINE_W = 300;
 const MACHINE_PAD = 20;
 const MACHINE_HEAD = 50;
 const LEFT_X = 250;
-const RIGHT_X = 620;
+const COL_STEP = 370; // next column's x (two columns)
+const COL_STEP_3 = 340; // with the middle column for hop machines
 const GAP = 30;
 
 type Box = { x: number; y: number; w: number; h: number };
 type HostInfo = { label: string; extras?: string[] };
-type CardKind = "exit" | "bridge" | "control" | "replica" | "extra" | "egress";
+type CardKind = "exit" | "bridge" | "route" | "control" | "replica" | "extra" | "egress";
+type Side = "left" | "mid" | "right";
 
 interface CardModel {
   id: string; // box id: node id, "replica:<exit>", "extra:<host>:<i>"
@@ -47,7 +52,7 @@ interface MachineModel {
   host: string;
   label: string;
   sub: string;
-  side: "left" | "right";
+  side: Side;
   cards: CardModel[];
   state: TopologyState;
 }
@@ -145,6 +150,7 @@ function buildMachines(snap: TopologySnapshot, hosts: Record<string, HostInfo>):
   const exits = snap.nodes.filter((n) => n.kind === "exit");
   const control = snap.nodes.find((n) => n.kind === "control");
   const egress = snap.nodes.find((n) => n.kind === "egress");
+  const routes = snap.nodes.filter((n) => n.kind === "route");
 
   const dns = checkById.get("dns");
   const dnsIP = dns?.detail?.match(/A → ([^,\s]+)/)?.[1];
@@ -181,6 +187,17 @@ function buildMachines(snap: TopologySnapshot, hosts: Record<string, HostInfo>):
       sub: rc ? rc.detail || rc.error || "" : ex.state === "down" ? "exit unreachable" : "not checked yet",
     });
   }
+  for (const r of routes) {
+    const exit = r.via ? byId.get(r.via) : undefined;
+    const to = exit?.label ?? r.via ?? "exit";
+    const awg = r.route_kind === "awg";
+    const ok = `${portOf(r.addr)}/${awg ? "udp" : "tcp"} → ${to}${latency(r.latency_ms)}`;
+    cards.push({
+      id: r.id, kind: "route", host: hostOf(r.addr), state: r.state, h: 60,
+      title: awg ? r.label : `Hop · ${r.label}`,
+      sub: r.state === "down" ? shortError(r.error) : r.state === "unknown" ? r.error || "not probed" : awg ? `${ok} · handshake` : ok,
+    });
+  }
   if (egress) {
     cards.push({
       id: egress.id, kind: "egress", host: hostOf(egress.addr), state: egress.state, h: 60,
@@ -200,7 +217,7 @@ function buildMachines(snap: TopologySnapshot, hosts: Record<string, HostInfo>):
     });
   }
 
-  const order: Record<CardKind, number> = { bridge: 0, exit: 0, replica: 1, control: 2, extra: 3, egress: 4 };
+  const order: Record<CardKind, number> = { bridge: 0, exit: 0, replica: 1, route: 1, control: 2, extra: 3, egress: 4 };
   const machines = new Map<string, MachineModel>();
   for (const c of cards) {
     let m = machines.get(c.host);
@@ -210,28 +227,35 @@ function buildMachines(snap: TopologySnapshot, hosts: Record<string, HostInfo>):
     }
     m.cards.push(c);
   }
-  const roleName: Record<CardKind, string> = { bridge: "bridge", control: "control plane", exit: "exit", egress: "egress proxy", replica: "", extra: "" };
+  const roleName: Record<CardKind, string> = { bridge: "bridge", route: "relay", control: "control plane", exit: "exit", egress: "egress proxy", replica: "", extra: "" };
   const list = Array.from(machines.values());
   for (const m of list) {
     m.cards.sort((a, b) => order[a.kind] - order[b.kind]);
     const hasExit = m.cards.some((c) => c.kind === "exit");
-    m.side = hasExit || !m.cards.some((c) => c.kind === "bridge" || c.kind === "control") ? "right" : "left";
+    m.side = hasExit ? "right"
+      : m.cards.some((c) => c.kind === "bridge" || c.kind === "control") ? "left"
+        : m.cards.some((c) => c.kind === "route") ? "mid" : "right";
     const roles = Array.from(new Set(m.cards.map((c) => roleName[c.kind]).filter(Boolean)));
     m.sub = (m.label !== m.host ? `${m.host} · ` : "") + roles.join(" + ");
     // extras are informational and never degrade a machine
     m.state = worst(m.cards.filter((c) => c.kind !== "extra").map((c) => c.state));
   }
-  // left column first (bridge/control machines), exits keep snapshot order
+  // left column first (bridge/control machines), then hops, exits keep snapshot order
   const idx = (m: MachineModel) => Math.min(...m.cards.map((c) => snap.nodes.findIndex((n) => n.id === c.id)).filter((i) => i >= 0), 1e9);
-  list.sort((a, b) => (a.side === b.side ? idx(a) - idx(b) : a.side === "left" ? -1 : 1));
+  const col: Record<Side, number> = { left: 0, mid: 1, right: 2 };
+  list.sort((a, b) => (a.side === b.side ? idx(a) - idx(b) : col[a.side] - col[b.side]));
   return list;
 }
 
 function layout(machines: MachineModel[], hasEgress: boolean) {
   const boxes = new Map<string, Box>();
   const machineBoxes = new Map<string, Box>();
-  const cols: Record<"left" | "right", MachineModel[]> = { left: [], right: [] };
+  const cols: Record<Side, MachineModel[]> = { left: [], mid: [], right: [] };
   for (const m of machines) cols[m.side].push(m);
+  const hasMid = cols.mid.length > 0;
+  const midX = LEFT_X + COL_STEP_3;
+  const rightX = hasMid ? LEFT_X + 2 * COL_STEP_3 : LEFT_X + COL_STEP;
+  const width = rightX + MACHINE_W + 200;
 
   // exits go first in their column; the control card waits until it sits
   // below the first exit so the direct clients → exit line crosses the left
@@ -261,9 +285,10 @@ function layout(machines: MachineModel[], hasEgress: boolean) {
     return bottoms;
   };
   const egressMachine = machines.find((m) => m.cards.some((c) => c.kind === "egress"));
-  const rightBottoms = place(cols.right, RIGHT_X, true);
+  const rightBottoms = place(cols.right, rightX, true);
   const leftBottoms = place(cols.left, LEFT_X, true);
-  let bottom = Math.max(...rightBottoms, ...leftBottoms, TOP + MACHINE_HEAD + 2 * MACHINE_PAD);
+  const midBottoms = place(cols.mid, midX, true);
+  let bottom = Math.max(...rightBottoms, ...leftBottoms, ...midBottoms, TOP + MACHINE_HEAD + 2 * MACHINE_PAD);
 
   // egress row sits under everything else so its line crosses no card, and
   // its machine's frame stretches down to include it
@@ -280,7 +305,7 @@ function layout(machines: MachineModel[], hasEgress: boolean) {
     boxes.set("taskless", { x: 20, y, w: 152, h: 60 });
   }
   // both columns end level
-  for (const side of ["left", "right"] as const) {
+  for (const side of ["left", "mid", "right"] as const) {
     const col = cols[side];
     if (!col.length) continue;
     const mb = machineBoxes.get(col[col.length - 1].host)!;
@@ -292,9 +317,9 @@ function layout(machines: MachineModel[], hasEgress: boolean) {
     ? (bridgeBottom + controlBox.y) / 2
     : firstExitCenter || (controlBox ? controlBox.y + controlBox.h / 2 : TOP + 80);
   boxes.set("clients", { x: 20, y: Math.max(TOP, clientsCenter - 40), w: 152, h: 80 });
-  boxes.set("internet", { x: 1010, y: Math.max(TOP, (firstExitCenter || clientsCenter) - 30), w: 100, h: 60 });
+  boxes.set("internet", { x: width - 110, y: Math.max(TOP, (firstExitCenter || clientsCenter) - 30), w: 100, h: 60 });
 
-  return { boxes, machineBoxes, height: bottom + 20 };
+  return { boxes, machineBoxes, height: bottom + 20, width };
 }
 
 function endPoint(from: string, toBox: Box, toKind?: string) {
@@ -362,7 +387,7 @@ export function Topology() {
 
   const machines = useMemo(() => (snap ? buildMachines(snap, hosts) : []), [snap, hosts]);
   const hasEgress = !!snap?.nodes.some((n) => n.kind === "egress");
-  const { boxes, machineBoxes, height } = useMemo(() => layout(machines, hasEgress), [machines, hasEgress]);
+  const { boxes, machineBoxes, height, width } = useMemo(() => layout(machines, hasEgress), [machines, hasEgress]);
   const cardById = useMemo(() => new Map(machines.flatMap((m) => m.cards).map((c) => [c.id, c])), [machines]);
   const machineOfHost = useMemo(() => new Map(machines.map((m) => [m.host, m])), [machines]);
 
@@ -372,7 +397,9 @@ export function Topology() {
     if (!snap) return [];
     const mapped = snap.edges
       .map((e) => ({ e, from: e.from, to: e.from === "control" && e.to !== "internet" ? `replica:${e.to}` : e.to }))
-      .filter(({ from, to }) => boxes.has(from) && boxes.has(to));
+      .filter(({ from, to }) => boxes.has(from) && boxes.has(to))
+      // a route on its exit's own machine (direct AmneziaWG) needs no line to it
+      .filter(({ from, to }) => !(cardById.get(from)?.kind === "route" && cardById.get(from)?.host === cardById.get(to)?.host));
     const fromClients = mapped.filter((m) => m.from === "clients").sort((a, b) => {
       const ba = boxes.get(a.to)!; const bb = boxes.get(b.to)!;
       return ba.y + ba.h / 2 - (bb.y + bb.h / 2);
@@ -393,7 +420,14 @@ export function Topology() {
       // labelled near its top, clear of the egress card
       const direct = from === "clients" && toKind === "exit";
       const p = at(to === "internet" && toKind !== "exit" && from !== "clients" ? 0.7 : 0.5);
-      return { e, d, mid: { x: p.x, y: p.y + (direct ? 18 : -12) }, idle, text: edgeText(e) };
+      // A red or grey line into (or out of) a card that already shows the same
+      // state needs no pill: the card says why. With the hop column these
+      // pills would otherwise land on the hop cards the lines cross.
+      // Route lines carry no pill either: the route card already shows port,
+      // target and latency, and these lines cross the busiest part of the map.
+      const routeLine = cardById.get(from)?.kind === "route" || toKind === "route";
+      const quiet = routeLine || (e.state !== "ok" && (cardById.get(to)?.state === e.state || cardById.get(from)?.state === e.state));
+      return { e, d, mid: { x: p.x, y: p.y + (direct ? 18 : -12) }, idle, text: quiet ? "" : edgeText(e) };
     });
   }, [snap, boxes, cardById]);
 
@@ -420,7 +454,7 @@ export function Topology() {
   const machineLabelOf = (host: string) => machineOfHost.get(host)?.label ?? host;
   const machineOfCheck = (c: TopologyCheck): string => {
     const [kind, id] = c.id.split(":");
-    if (kind === "exit" || kind === "replica" || kind === "bridge") return machineLabelOf(cardById.get(id)?.host ?? "");
+    if (kind === "exit" || kind === "replica" || kind === "bridge" || kind === "route") return machineLabelOf(cardById.get(id)?.host ?? "");
     if (kind === "egress") return machineLabelOf(cardById.get("egress")?.host ?? "");
     return machineLabelOf(cardById.get("control")?.host ?? "");
   };
@@ -443,10 +477,13 @@ export function Topology() {
 
       {snap && (
         <Card>
-          <CardHeader><CardTitle className="text-base">How traffic flows · by machine</CardTitle></CardHeader>
+          <CardHeader>
+            <CardTitle className="text-base">How traffic flows · by machine</CardTitle>
+            <p className="text-xs text-muted-foreground">Probes run from the control plane (FirstVDS, Moscow), not from a home line.</p>
+          </CardHeader>
           <CardContent>
             <div className="overflow-x-auto">
-              <svg ref={svgRef} viewBox={`0 0 ${W} ${height}`} style={{ width: "100%", minWidth: 760, height: "auto", display: "block" }} aria-label="Traffic map by machine">
+              <svg ref={svgRef} viewBox={`0 0 ${width} ${height}`} style={{ width: "100%", minWidth: 760, height: "auto", display: "block" }} aria-label="Traffic map by machine">
                 <defs>
                   <marker id="topo-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
                     <path d="M0 0 L10 5 L0 10 z" fill="var(--muted-foreground)" />
@@ -557,15 +594,16 @@ export function Topology() {
                     <TableCell>{c.label}</TableCell>
                     <TableCell>{stateBadge(c.state)}</TableCell>
                     <TableCell>{c.latency_ms ? `${c.latency_ms} ms` : "—"}</TableCell>
-                    <TableCell>{c.id.startsWith("exit:") || c.id.startsWith("bridge:") ? c.devices : "—"}</TableCell>
+                    <TableCell>{c.id.startsWith("exit:") || c.id.startsWith("bridge:") || (c.id.startsWith("route:") && cardById.get(c.id.slice(6))?.title.startsWith("Hop")) ? c.devices : "—"}</TableCell>
                     <TableCell className="text-muted-foreground">{ago(c.checked_at, now)}</TableCell>
-                    <TableCell className="font-mono text-xs">{c.state === "down" && c.error ? c.error : c.detail}</TableCell>
+                    <TableCell className="font-mono text-xs">{c.state !== "ok" && c.error ? c.error : c.detail}</TableCell>
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
             <p className="text-xs text-muted-foreground mt-3">
-              The control plane runs these probes while this page is open. Bridges are checked over TCP through their forwarding; UDP is not probed.
+              The control plane runs these probes while this page is open. Bridges and hops are checked over TCP through their forwarding;
+              AmneziaWG routes with a real handshake by a monitor peer (forwarding disabled). The Proxyness UDP transport is not probed.
               Machine names and rows without a probe are set on the Servers page.
             </p>
           </CardContent>

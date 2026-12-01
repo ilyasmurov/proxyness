@@ -218,7 +218,9 @@ export interface TopologyCheck {
   checked_at: string; detail?: string; error?: string;
 }
 export interface TopologyNode {
-  id: string; kind: "clients" | "bridge" | "exit" | "internet" | "control" | "source" | "egress";
+  id: string; kind: "clients" | "bridge" | "exit" | "route" | "internet" | "control" | "source" | "egress";
+  // route nodes (PRXNS-35): monitoring-only paths from service_config.routes
+  route_kind?: "tls" | "awg"; feeds?: string[];
   label: string; sub?: string; addr?: string; via?: string; state: TopologyState;
   latency_ms?: number; devices: number; total_devices?: number; error?: string; checks?: TopologyCheck[];
 }
